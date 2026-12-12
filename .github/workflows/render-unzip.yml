@@ -1,0 +1,156 @@
+name: HackLife Render Paralel
+# Versi browser-upload: cukup upload paket-push.zip ke root repo + file ini
+# sebagai .github/workflows/render.yml, lalu Run workflow.
+# Isi zip: engine/, videos/, .github/ — workflow meng-unzip-nya sendiri.
+# Render 1080x1920 30fps per potongan 5 detik (matrix), stitch + loudnorm -14 LUFS.
+# Repo publik: JANGAN taruh token/rahasia di repo ini.
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: "Slug video (folder videos/<slug>/)"
+        required: true
+        default: "video-001"
+      duration:
+        description: "Durasi detik"
+        required: true
+        default: "69.47"
+      chunk_seconds:
+        description: "Detik per potongan"
+        required: true
+        default: "5"
+      page:
+        description: "Halaman engine (fallback engine/render.cjs)"
+        required: false
+        default: "index.html"
+      xq:
+        description: "Query ekstra engine, contoh &viewer=1&skit=1"
+        required: false
+        default: ""
+concurrency:
+  group: render-${{ inputs.slug }}
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math
+          dur=float("${{ inputs.duration }}"); ch=float("${{ inputs.chunk_seconds }}")
+          n=math.ceil(dur/ch)
+          inc=[{"i":i,"t0":round(i*ch,3),"t1":round(min(dur,(i+1)*ch),3)} for i in range(n)]
+          print("matrix="+json.dumps({"include":inc}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip paket-push.zip bila ada
+        run: |
+          if [ -f paket-push.zip ]; then
+            unzip -o paket-push.zip
+            echo "paket-push.zip ter-unzip:"
+            ls -d engine videos .github 2>/dev/null || true
+          else
+            echo "paket-push.zip tidak ada, pakai isi repo apa adanya"
+          fi
+          test -f engine/package.json
+          test -d "videos/${{ inputs.slug }}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+      - name: Cache Chromium apt
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-chromium-${{ runner.os }}
+      - name: Install Chromium + ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq chromium-browser ffmpeg || sudo apt-get install -y -qq chromium ffmpeg
+          which chromium-browser chromium google-chrome || true
+          ffmpeg -version | head -1
+      - name: Install engine deps
+        working-directory: engine
+        run: npm ci --no-audit --no-fund
+      - name: CRF 17 (standar 1080p)
+        run: sed -i "s/'-crf', '20'/'-crf', '17'/" engine/render.cjs
+      - name: Render potongan ${{ matrix.i }}
+        env:
+          T0: ${{ matrix.t0 }}
+          T1: ${{ matrix.t1 }}
+          PAGE: ${{ inputs.page }}
+          XQ: ${{ inputs.xq }}
+          SLUG: ${{ inputs.slug }}
+          CHROME_ARGS: '["--use-gl=angle","--use-angle=swiftshader","--enable-unsafe-swiftshader","--no-sandbox","--disable-dev-shm-usage"]'
+        run: |
+          export CHROME="$(command -v chromium-browser || command -v chromium || command -v google-chrome)"
+          echo "CHROME=$CHROME T0=$T0 T1=$T1 SLUG=$SLUG"
+          mkdir -p out
+          if [ -f "videos/$SLUG/render.mjs" ]; then
+            # render.mjs mengimpor dari scene/node_modules; deps ada di engine/
+            if [ -d "videos/$SLUG/scene" ] && [ ! -e "videos/$SLUG/scene/node_modules" ]; then
+              ln -s "$GITHUB_WORKSPACE/engine/node_modules" "videos/$SLUG/scene/node_modules"
+            fi
+            node "videos/$SLUG/render.mjs" "$GITHUB_WORKSPACE/out/chunk-${{ matrix.i }}.mp4" 1080 1920 30
+          else
+            (cd engine && node render.cjs "out/chunk-${{ matrix.i }}.mp4" 1080 1920 30)
+            cp "engine/out/chunk-${{ matrix.i }}.mp4" "out/chunk-${{ matrix.i }}.mp4"
+          fi
+          ffprobe -v error -show_entries stream=width,height,r_frame_rate -show_entries format=duration -of default=nw=1 "out/chunk-${{ matrix.i }}.mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.slug }}-chunk-${{ matrix.i }}
+          path: out/chunk-${{ matrix.i }}.mp4
+          retention-days: 7
+  stitch:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip paket-push.zip bila ada (buat voice.wav)
+        run: |
+          if [ -f paket-push.zip ]; then
+            unzip -o paket-push.zip
+          else
+            echo "paket-push.zip tidak ada, pakai isi repo apa adanya"
+          fi
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.slug }}-chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Stitch + mux audio + loudnorm -14 + faststart
+        run: |
+          set -e
+          ls -1 chunks/chunk-*.mp4 | sort -t- -k2 -n > list.txt
+          sed -i "s/^/file '/;s/$/'/" list.txt; cat list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy video-only.mp4
+          AUDIO="videos/${{ inputs.slug }}/voice.wav"
+          if [ -f "$AUDIO" ]; then
+            ffmpeg -v error -y -i video-only.mp4 -i "$AUDIO" -map 0:v -map 1:a \
+              -c:v copy -c:a aac -b:a 192k -af loudnorm=I=-14:TP=-1:LRA=11 \
+              -shortest -movflags +faststart "${{ inputs.slug }}-1080p.mp4"
+          else
+            echo "PERINGATAN: $AUDIO tidak ada, output tanpa audio"
+            ffmpeg -v error -y -i video-only.mp4 -c copy -movflags +faststart "${{ inputs.slug }}-1080p.mp4"
+          fi
+          ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate -show_entries format=duration -of default=nw=1 "${{ inputs.slug }}-1080p.mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.slug }}-1080p
+          path: ${{ inputs.slug }}-1080p.mp4
+          retention-days: 14
